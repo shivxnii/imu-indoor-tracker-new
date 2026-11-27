@@ -1,0 +1,19 @@
+DEPLOY THIS VERSION
+
+1. Push the contents of this folder (imu-indoor-tracker) to GitHub.
+2. Vercel Root Directory: frontend
+3. Build Command: npm run build
+4. Output Directory: dist
+5. Vercel Environment Variable:
+   VITE_FIREBASE_DATABASE_URL = exact URL shown in Firebase > Realtime Database
+6. Firebase Realtime Database > Rules: publish database.rules.json (temporary demo rules only).
+7. Redeploy.
+
+After deployment:
+Laptop: https://YOUR-VERCEL-DOMAIN/#accel
+Phone:  https://YOUR-VERCEL-DOMAIN/#accel-send
+Camera (optional, existing app): https://YOUR-VERCEL-DOMAIN/#tracker
+
+On BOTH phone and laptop select Firebase (cloud), session code test1.
+On phone tap Start streaming (phone sensor) and allow motion access.
+See ACCEL_TEST.md for details and safety notes.
