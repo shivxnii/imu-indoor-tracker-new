@@ -21,6 +21,7 @@ export default function Dashboard() {
     <main className="wide">
       <header style={{ marginBottom: 8 }}>
         <h1 style={{ margin: "0 0 6px" }}>Yardwise indoor position monitor (laptop)</h1>
+        <p className="note" style={{ margin: "0 0 8px" }}><a href="#accel">Accelerometer streaming test dashboard (cloud)</a></p>
         <p className="note" style={{ margin: "0 0 8px" }}>This screen receives the phone's live camera frames, sensor readings and position estimates over your local Wi-Fi. Open the normal app URL on the Android phone (without #monitor), then start its camera and lock the floor calibration.</p>
         <div className="row" style={{ gap: 8 }}>
           <Pill ok={phoneOk} label="Phone" text={phoneOk ? "connected" : d.phones.length ? "listed, no data" : "disconnected"} />

@@ -33,6 +33,7 @@ export default function App() {
         <p className="lead">This phone reads its own camera and sensors. When a laptop monitor connects on the same Wi-Fi, live data is shared only over your local network.</p>
         <LinkStatus />
         <p className="note" style={{ marginTop: 4 }}>Laptop browsers open the live monitor automatically. To force phone mode use <b>#phone</b>; to force monitor mode use <b>#monitor</b>.</p>
+        <p className="note" style={{ marginTop: 4 }}><a href="#accel">← Back to the accelerometer streaming test</a> (<a href="#accel-send">phone sender</a>)</p>
         <ModeSelector />
         <nav role="tablist">
           <button role="tab" aria-selected={tab === "guide"} className={tab === "guide" ? "" : "alt"} onClick={() => setTab("guide")}>Start here</button>

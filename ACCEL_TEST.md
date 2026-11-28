@@ -1,78 +1,39 @@
-# Yardwise accelerometer demo — quick deployment
+# Accelerometer streaming test (Step 1)
 
-## What this demo does
-This is the first milestone only: **physical phone accelerometer → Firebase Realtime Database → live laptop dashboard**. It does not use the camera, tile detection, floor calibration, or positioning calculations. The existing camera/tracker project remains available separately at `/#tracker`.
+Goal: prove the chain **phone accelerometer -> Firebase Realtime Database -> live dashboard**. Raw X/Y/Z only, no positioning.
+The tracker app and its camera features are untouched; this is a separate page inside the same app.
 
-## Deploy to Vercel (fast path)
-1. Extract the ZIP and push the contents of the `imu-indoor-tracker` folder to your GitHub repository.
-2. In Vercel, import that repository (or update your existing project).
-3. Set **Root Directory** to `frontend`.
-4. Framework preset: **Vite**; Build Command: `npm run build`; Output Directory: `dist`.
-5. In Firebase Console, open your existing `yard management` project. Go to **Build → Realtime Database** and create the database if it does not exist. Copy the exact Database URL displayed at the top.
-6. In Vercel → Project → Settings → Environment Variables, add:
-   - Key: `VITE_FIREBASE_DATABASE_URL`
-   - Value: the exact Realtime Database URL (example format only: `https://your-project-default-rtdb.firebaseio.com`)
-   - Select Production (and Preview if you use preview deployments).
-7. In Firebase Realtime Database → Rules, publish the temporary prototype rules below.
-8. Redeploy. Vite reads `VITE_` variables at build time, so redeployment is required after changing the variable.
+The plain address now opens this test (phones get the sender, laptops the dashboard). The camera tracker is at `/#tracker`.
 
-## Temporary Firebase rules for this demo
-The project contains the same rules in `database.rules.json`. For a quick demo, paste and Publish:
+| Page | URL | Open it on |
+|---|---|---|
+| Phone sender | `https://<your-site>/#accel-send` | the Android phone (HTTPS is required for motion sensors) |
+| Dashboard | `https://<your-site>/#accel` | laptop (or any browser) |
 
-```json
-{
-  "rules": {
-    ".read": false,
-    ".write": false,
-    "accel": {
-      "$code": {
-        ".read": true,
-        ".write": true,
-        "live": {
-          ".validate": "newData.hasChildren(['n','t','ax','ay','az'])"
-        }
-      }
-    }
-  }
-}
-```
+Both pages use the same **Session code** (default `test1`). Links to both are also on the tracker's start screen.
 
-These rules intentionally allow unauthenticated read/write access to `/accel/<session-code>`. This is acceptable only for a short, non-sensitive prototype demonstration. Do not use for production or personal data.
+## One-time Firebase setup (about 15 minutes)
+1. console.firebase.google.com > Add project (Analytics not needed).
+2. Build > **Realtime Database** > Create database > pick a region > start in **test mode**.
+3. Project settings > Your apps > **Web** (`</>`) > register app > copy the `firebaseConfig` values.
+4. Put them in `.env` next to `.env.example` (local) and in Vercel > Settings > Environment Variables (deployed):
+   `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_DATABASE_URL`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID`.
+   `VITE_FIREBASE_DATABASE_URL` is the URL shown at the top of the Realtime Database page. Redeploy after adding variables.
+5. Optional but recommended: paste `database.rules.json` into the Realtime Database **Rules** tab. It opens only `/accel/<code>` (no login), which is fine for a short test but not for anything sensitive.
 
-**Firebase setup simplification:** this implementation uses the Realtime Database REST + Server-Sent Events interface. It requires only the database URL; no Firebase Web App registration, API key, auth domain, project ID, service account, or extra server is needed.
+## Run the test
+`cd frontend && npm install && npm run dev`, or just use the Vercel link.
 
-## Demo URLs after deployment
-Replace `YOUR-VERCEL-DOMAIN` with your deployed domain:
+1. **Stationary:** phone flat, screen up. Phone page > *Start streaming (phone sensor)*. Dashboard shows X/Y/Z, the 15 s chart, samples per second and delay. Check 1 turns **STABLE** (std < 0.15 m/s² on all axes); with gravity included Z is about +9.8 on Android.
+2. **Directional:** set send rate to 30 Hz, then one straight stroke each: left, right, forward, back. Check 2 shows which axis responded most, and *Detected strokes* names the direction (left = X first goes negative, forward = Y first goes positive).
+3. **Streaming:** the Data pill stays *live*; the table shows received samples per second, delay in ms and missed samples.
+4. The **Milestone checklist** on the dashboard ticks the five things the test must establish (sensor live, cloud receives, real-time updates, four directions detected, stationary stable). Ticks stay until you press Clear. Simulated data never ticks item 1, and the Local demo never ticks item 2, so a full 5/5 means the real phone and Firebase were used.
+5. *Download CSV* saves what the dashboard saw, for the report.
 
-- **Laptop dashboard:** `https://YOUR-VERCEL-DOMAIN/#accel`
-- **Phone sender:** `https://YOUR-VERCEL-DOMAIN/#accel-send`
-- **Existing optional camera tracker:** `https://YOUR-VERCEL-DOMAIN/#tracker`
+No phone handy? Use **Start simulated data** on the sender page (it generates rest + left/right/forward/back strokes) or the **Local demo** backend (two tabs, no Firebase).
 
-Use the same session code (`test1` by default) and select **Firebase (cloud)** on both devices. On the phone tap **Start streaming (phone sensor)** and allow motion permission. Leave the phone page open. The laptop should show the exact X/Y/Z sample values sent by the phone.
-
-## Local development
-The Vite config uses the project root as its env directory. In PowerShell, from the extracted `imu-indoor-tracker` folder:
-
-```powershell
-Copy-Item .env.example .env.local
-notepad .env.local
-```
-
-Paste your actual URL into `.env.local`, save, then:
-
-```powershell
-cd frontend
-npm install
-npm run dev -- --host 0.0.0.0
-```
-
-Use the HTTPS URL printed by Vite on the phone. If the phone browser warns about the development certificate, accept it for local testing. The deployed Vercel URL is HTTPS automatically.
-
-## Test protocol (senior's acceptance criteria)
-1. **Stationary:** lay the phone flat, screen up. Start streaming at 10 Hz. Dashboard values should be stable with minor noise. Android commonly shows about +9.8 m/s² on Z when gravity is included.
-2. **Directional:** keep the phone flat and top edge pointing away. Move it in one straight stroke left, right, forward, backward. Dashboard shows the actual raw values and identifies the axis with the largest response. Axis/sign mapping depends on device orientation and is an observation, not a guaranteed universal mapping.
-3. **Streaming:** confirm sample count rises, incoming rate is near 10/s, and the dashboard Data indicator remains live.
-4. **Evidence:** use Download CSV on the dashboard to save the exact received samples.
-
-## Important sensor note
-The browser `devicemotion` API reports acceleration in the phone's coordinate frame, not room/world coordinates. `accelerationIncludingGravity` includes gravity; `acceleration` may be null on some phones. This demo displays the raw X/Y/Z values, and can optionally show gravity-free values if the phone/browser supplies them. It does not calculate distance or position from acceleration.
+## Notes
+- Browsers cap `devicemotion` at roughly 60 Hz; 100-1000 Hz needs a native app later. 10 Hz is the target for this milestone.
+- iOS Safari asks for motion permission on the button tap and reports the *gravity-included* signs inverted compared to Android. The *Without gravity* option and the stroke detector are not affected.
+- The tracker's own phone-to-laptop link (`/ws`) only exists in the local dev server (`run.ps1`); it cannot work on Vercel. This test does not use it.
+- Samples are written to one node per session (`/accel/<code>/live`, overwritten), so storage does not grow.
