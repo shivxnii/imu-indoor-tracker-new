@@ -6,7 +6,9 @@
       "$code": {
         ".read": true,
         ".write": true,
-        "live": { ".validate": "newData.hasChildren(['n','t','ax','ay','az'])" }
+        "live": {
+          ".validate": "newData.hasChildren(['n','t','ax','ay','az'])"
+        }
       }
     }
   }
