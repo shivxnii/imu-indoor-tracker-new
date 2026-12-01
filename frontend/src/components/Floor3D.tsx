@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TState } from "../tracking/tracker";
-import { Pt, tileAt } from "../tracking/grid";
+import { Pt, clampToFloor, tileAt } from "../tracking/grid";
 
 // Scene units are millimetres. Room X -> scene x, room Y -> scene -z (so +Y points "up" on a top view).
 // Layers, bottom to top: plinth -> shadowed base slab -> marble tiles (the current one rises and glows) -> grid glow lines -> trail ribbon -> camera-direction cone -> phone with beam and pulse ring.
@@ -157,15 +157,16 @@ export default function Floor3D({ t, onPick }: { t: TState; onPick: (p: Pt) => v
       const now = performance.now(), T = (now - t0) / 1000, s = stRef.current;
       if (tween) { const k = Math.min(1, (now - tween.t0) / tween.dur); cam.position.lerpVectors(tween.from, tween.to, ease(k)); cam.lookAt(controls.target); if (k >= 1) { tween = null; controls.enabled = true; } }
       startG.position.set(s.start.x, TH + 3, -s.start.y); const ps = 1 + 0.35 * ((T % 1.6) / 1.6); r2.scale.set(ps, ps, 1); (r2.material as THREE.MeshBasicMaterial).opacity = 0.6 * (1 - (T % 1.6) / 1.6);
-      if (s.pos) {
+      const sp = s.pos ? clampToFloor(cfg, s.pos) : null; // the phone, its tile and its uncertainty disc are always drawn ON the floor model, whatever the estimate says
+      if (sp) {
         phone.visible = true;
-        phone.position.x += (s.pos.x - phone.position.x) * 0.22; phone.position.z += (-s.pos.y - phone.position.z) * 0.22; phone.position.y = TH + 4;
+        phone.position.x += (sp.x - phone.position.x) * 0.22; phone.position.z += (-sp.y - phone.position.z) * 0.22; phone.position.y = TH + 4;
         const want = -((s.heading ?? 0) * Math.PI) / 180; let d = want - lastRot; d = Math.atan2(Math.sin(d), Math.cos(d)); lastRot += d * 0.25; phone.rotation.y = lastRot;
         hover.position.y = 10 + Math.sin(T * 2.2) * 3;                     // gentle hover
         const pk = (T % 1.4) / 1.4; pulse.scale.set(1 + pk * 2.2, 1 + pk * 2.2, 1); (pulse.material as THREE.MeshBasicMaterial).opacity = 0.6 * (1 - pk);
         cone.visible = s.heading !== null; (cone.material as THREE.MeshBasicMaterial).opacity = 0.13 + 0.05 * Math.sin(T * 3);
       } else phone.visible = false;
-      const hit = s.pos ? tileAt(s.cfg, s.pos.x, s.pos.y) : null, idx = hit ? hit.row * cols + hit.col : -1;
+      const hit = sp ? tileAt(s.cfg, sp.x, sp.y) : null, idx = hit ? hit.row * cols + hit.col : -1;
       if (idx !== lastIdx) lastIdx = idx;
       tiles.forEach((m, i) => {      // the current tile rises, tints teal and pulses; others settle back
         const on = i === idx, mat = m.material as THREE.MeshStandardMaterial, want = TH / 2 + (on ? 14 : 0);
@@ -173,8 +174,8 @@ export default function Floor3D({ t, onPick }: { t: TState; onPick: (p: Pt) => v
         mat.color.lerp(on ? hiTint : white, 0.15); mat.emissive.setRGB(0, on ? 0.12 + 0.05 * Math.sin(T * 4) : 0, on ? 0.1 : 0);
         (glow[i].material as THREE.LineBasicMaterial).opacity += ((on ? 0.6 + 0.4 * Math.sin(T * 4) : 0) - (glow[i].material as THREE.LineBasicMaterial).opacity) * 0.2;
       });
-      if (s.trail !== lastTrail && (s.trail.length !== lastN || s.trail[s.trail.length - 1] !== undefined)) { lastTrail = s.trail; lastN = s.trail.length; buildTrail(s.trail); }
-      if (s.sigma !== null && s.pos && s.status !== "not-calibrated") { unc.visible = true; unc.scale.set(s.sigma, s.sigma, 1); unc.position.set(s.pos.x, TH + 3, -s.pos.y); } else unc.visible = false;
+      if (s.trail !== lastTrail && (s.trail.length !== lastN || s.trail[s.trail.length - 1] !== undefined)) { lastTrail = s.trail; lastN = s.trail.length; buildTrail(s.trail.map((p) => clampToFloor(cfg, p))); }
+      if (s.sigma !== null && sp && s.status !== "not-calibrated") { unc.visible = true; unc.scale.set(s.sigma, s.sigma, 1); unc.position.set(sp.x, TH + 3, -sp.y); } else unc.visible = false;
       controls.update(); renderer.render(scene, cam);
     };
     loop();

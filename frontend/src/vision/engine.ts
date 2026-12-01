@@ -12,6 +12,9 @@ import { CORNER_LABEL, Grout, convexQuad, detectGrout, fitCalib, worldCorners, w
  *   flow    : optical-flow tracking of the floor plane from the latest marker/manual anchor. RELATIVE: it drifts, and its scale
  *             depends on the anchor. It is switched off by default and always labelled as drifting.
  * Tile-line detection (Hough) is an overlay only; it never feeds position.
+ * Flow is made robust against dropouts: a failed frame never throws away the reference frame (the next frames retry over a longer baseline),
+ * and when the floor is really lost the engine re-acquires it from stored KEY FRAMES (the calibration/marker/manual frame, plus a recent one) instead of
+ * resuming from a stale grid. Poses that are physically impossible are rejected, so a bad track cannot fling the phone off the floor.
  * Nothing here is simulated: every number is computed from frames delivered by getUserMedia.
  */
 export type FixSource = "marker" | "manual" | "flow";
@@ -27,6 +30,8 @@ export interface VisionState {
   markers: { id: number; known: boolean; corners: P2[] }[];
   segs: LineResult["segs"]; lineCorners: P2[]; detectTiles: boolean;
   flowOn: boolean; flowFeatures: number; flowPathMm: number;
+  /** Feature points drawn on the video: tracked optical-flow points (flowHold=false) or, while tracking is held/lost, candidate points found on the live frame (flowHold=true). */
+  flowPts: P2[]; flowHold: boolean;
   anchor: "marker" | "manual" | null; fix: CamFix | null; fixCount: number; lastFixAt: number; lost: boolean; msg: string;
   trail: P2[]; fScale: number; offset: P2;
   manual: { active: boolean; region: number | "all"; pts: P2[] };
@@ -41,6 +46,18 @@ export interface VisionState {
 }
 
 const MAX_W = 640, MIN_DT = 70, LOST_MS = 1200, RMS_MAX = 4, TRAIL_MAX = 3000;
+const KEY_RETRY_MS = 160;     // minimum gap between key-frame re-acquisition attempts
+const ANCHOR_CHECK_MS = 1200; // how often the pristine anchor key frame is used to cancel optical-flow drift
+const RECENT_KEY_MS = 2500;   // how often the "recent" key frame is refreshed while tracking is healthy
+const SEG_HOLD_MS = 800;      // the cyan tile-line overlay is kept this long when a detection pass finds nothing (blur), so it does not flicker off
+const KEY_LEVELS = 4;         // pyramid depth for key-frame registration (capture range about 45 px of image motion)
+const CAND_MS = 350;          // candidate-point refresh interval while the flow reference is held
+/** A stored view of the floor: grey pyramid, features found in it and the floor->image homography valid for exactly that image.
+ *  anchor = calibration / marker / manual view (pristine), recent = a healthy view refreshed every few seconds, held = the last good flow frame while flow is failing. */
+interface Key { kind: "anchor" | "recent" | "held"; pyr: Gray[]; pts: P2[]; H: Mat3; at: number }
+/** Physically possible camera pose over this floor (a hand-held phone). Anything else is a failed track, never a position. */
+const plausible = (p: Pose) => p.cam.x > -1500 && p.cam.x < FLOOR.roomL + 1500 && p.cam.y > -1500 && p.cam.y < FLOOR.roomB + 1500 && p.cam.z > 40 && p.cam.z < 4000 && p.tiltDeg < 80;
+const norm9 = (H: Mat3): Mat3 => (Math.abs(H[8]) > 1e-12 ? H.map((v) => v / H[8]) : H);
 const LS = "imu-tracker.vision.v1";
 const wrap360 = (d: number) => ((d % 360) + 360) % 360;
 
@@ -52,12 +69,13 @@ class VisionEngine {
   private prevPyr: Gray[] | null = null; private pts: P2[] = []; private Hcur: Mat3 | null = null; private lastGood = 0; private lastCamXY: P2 | null = null;
   private fixId = 0; private fpsT: number[] = []; private lastSegs: Seg[] = []; private lastSegsAt = 0;
   private snap: { pyr: Gray[]; img: ImageData } | null = null;
+  private keys: Key[] = []; private failN = 0; private lastKeyTry = 0; private lastAnchorChk = 0; private lastCand = 0; private lastSegsKeep = 0;
 
   constructor() {
     let fScale = 0.75, ox = 0, oy = 0, flowOn = false, detectTiles = true, autoGrid = true;
     try { const j = JSON.parse(localStorage.getItem(LS) || "{}"); fScale = j.fScale ?? fScale; ox = j.ox ?? 0; oy = j.oy ?? 0; flowOn = !!j.flowOn; detectTiles = j.detectTiles ?? true; autoGrid = j.autoGrid ?? true; } catch { /* ignore */ }
     this.st = {
-      running: false, fps: 0, procW: 0, procH: 0, frames: 0, markers: [], segs: [], lineCorners: [], detectTiles, flowOn, flowFeatures: 0, flowPathMm: 0,
+      running: false, fps: 0, procW: 0, procH: 0, frames: 0, markers: [], segs: [], lineCorners: [], detectTiles, flowOn, flowFeatures: 0, flowPathMm: 0, flowPts: [], flowHold: false,
       anchor: null, fix: null, fixCount: 0, lastFixAt: 0, lost: false, msg: "Camera off.", trail: [], fScale, offset: { x: ox, y: oy },
       manual: { active: false, region: "all", pts: [] }, H: null, frozen: null,
       calib: { phase: "off", pts: [], mids: [null, null, null, null], frozen: true }, calibH: null, grout: { v: null, h: null, at: 0 }, probe: null, autoGrid, gridFix: { lines: 0, ex: 0, ey: 0, rot: 0, scale: 0, at: 0, total: 0 }
@@ -76,17 +94,17 @@ class VisionEngine {
   setDetectTiles(on: boolean) { this.set({ detectTiles: on, segs: on ? this.st.segs : [], lineCorners: on ? this.st.lineCorners : [] }); this.save(); }
   setAutoGrid(on: boolean) { this.set({ autoGrid: on }); this.save(); }
   resetTrail() { this.set({ trail: [] }); }
-  clearAnchor() { this.Hcur = null; this.prevPyr = null; this.pts = []; this.lastCamXY = null; this.snap = null; this.set({ anchor: null, fix: null, H: null, lost: false, flowPathMm: 0, trail: [], frozen: null, calib: { phase: "off", pts: [], mids: [null, null, null, null], frozen: true }, calibH: null, grout: { v: null, h: null, at: 0 }, probe: null, msg: "Anchor and floor calibration cleared. Calibrate the floor again or show a registered marker." }); this.frameCbs.forEach((cb) => cb()); }
+  clearAnchor() { this.Hcur = null; this.prevPyr = null; this.pts = []; this.lastCamXY = null; this.snap = null; this.keys = []; this.failN = 0; this.set({ anchor: null, fix: null, H: null, lost: false, flowPathMm: 0, flowPts: [], flowHold: false, trail: [], frozen: null, calib: { phase: "off", pts: [], mids: [null, null, null, null], frozen: true }, calibH: null, grout: { v: null, h: null, at: 0 }, probe: null, msg: "Anchor and floor calibration cleared. Calibrate the floor again or show a registered marker." }); this.frameCbs.forEach((cb) => cb()); }
 
   /* ---- video attach ---- */
   attach(video: HTMLVideoElement) {
-    this.video = video; this.prevPyr = null; this.pts = []; this.lastGood = 0;
+    this.video = video; this.prevPyr = null; this.pts = []; this.lastGood = 0; this.failN = 0;
     this.set({ running: true, frames: 0, msg: "Looking for registered markers…", lost: false });
     cancelAnimationFrame(this.raf); this.raf = requestAnimationFrame(this.loop);
   }
   detach() {
-    cancelAnimationFrame(this.raf); this.video = null; this.prevPyr = null; this.pts = []; this.snap = null;
-    this.set({ running: false, fps: 0, markers: [], segs: [], lineCorners: [], flowFeatures: 0, lost: false, frozen: null, manual: { active: false, region: "all", pts: [] }, calib: { phase: "off", pts: [], mids: [null, null, null, null], frozen: true }, calibH: null, grout: { v: null, h: null, at: 0 }, probe: null, msg: "Camera off." });
+    cancelAnimationFrame(this.raf); this.video = null; this.prevPyr = null; this.pts = []; this.snap = null; this.failN = 0;
+    this.set({ running: false, fps: 0, markers: [], segs: [], lineCorners: [], flowFeatures: 0, flowPts: [], flowHold: false, lost: false, frozen: null, manual: { active: false, region: "all", pts: [] }, calib: { phase: "off", pts: [], mids: [null, null, null, null], frozen: true }, calibH: null, grout: { v: null, h: null, at: 0 }, probe: null, msg: "Camera off." });
     this.frameCbs.forEach((cb) => cb());
   }
 
@@ -134,10 +152,23 @@ class VisionEngine {
     const pose = poseFromHomography(H, this.K()); if (!pose) { this.set({ msg: "These corners give an impossible camera pose. Check that they outline the floor in the right order." }); return; }
     const now = performance.now(); let pyr: Gray[];
     if (c.frozen && this.snap) pyr = this.snap.pyr; else { const { img } = this.grab(); pyr = pyramid(toGray(img), 3); }
-    this.snap = null; this.Hcur = H; this.lastGood = now; this.lastCamXY = null; this.prevPyr = pyr; this.pts = detectFeatures(pyr[0], 140, 22);
+    this.snap = null; this.lastCamXY = null; this.failN = 0; this.lastKeyTry = 0; this.lastAnchorChk = now; this.keys = [];
+    this.setKey("anchor", pyr, H, now); // the pristine, user-tapped view of the floor: used to register the live frame now and to re-acquire the floor later
     this.st.flowOn || this.setFlow(true);
-    this.publishFix("manual", H, pose, null, 0, now, 40);
-    this.set({ frozen: null, calib: { ...c, phase: "locked", frozen: false }, calibH: H, H, anchor: "manual", lost: false, flowPathMm: 0, grout: { v: null, h: null, at: 0 }, msg: "Calibration locked. The grid now follows the floor by optical flow (it can drift). Position fixed from your four corners." });
+    // The corners were tapped on `pyr`, which may be a frozen frame. The phone has usually moved since then (editing takes seconds), so the grid
+    // must be registered onto the CURRENT frame. Tracking from the old frame in the normal per-frame way failed straight away and left a static grid.
+    let Hl: Mat3 = H, registered = true, next: P2[] | null = null, livePyr: Gray[] = pyr;
+    if (c.frozen && this.video && this.video.videoWidth > 0) {
+      const { img } = this.grab(), cur = pyramid(toGray(img), 3), r = this.keyTrack(this.keys[0], cur);
+      if (r) { Hl = r.H; next = r.next; livePyr = cur; } else registered = false;
+    }
+    const livePose = registered ? poseFromHomography(Hl, this.K()) ?? pose : pose;
+    this.Hcur = Hl; this.lastGood = now; this.prevPyr = livePyr; // not registered: the grid is still shown (as before) and flow/key frames keep trying; it only turns "lost" if that fails for LOST_MS
+    this.pts = registered && next && next.length >= 8 ? next.concat(detectFeatures(livePyr[0], Math.max(0, 140 - next.length), 22, next)) : this.keys[0].pts.slice();
+    this.publishFix("manual", Hl, livePose, null, 0, now, null, undefined, registered ? 40 : 120);
+    this.set({ frozen: null, calib: { ...c, phase: "locked", frozen: false }, calibH: Hl, H: Hl, anchor: "manual", lost: false, flowPathMm: 0, flowFeatures: this.pts.length, flowPts: this.pts.slice(0, 150), flowHold: false, grout: { v: null, h: null, at: 0 },
+      msg: registered ? "Calibration locked on the live frame. The grid now follows the floor by optical flow (it can drift; the calibration view is used to cancel drift when it is seen again). Position fixed from your four corners."
+        : "Calibration locked on the frozen frame. If the phone moved since you tapped the corners the grid may sit off the floor: hold the phone as it was (tracking re-attaches by itself) or press Edit corners / lines." });
     this.frameCbs.forEach((cb) => cb());
   }
   /** Re-open the locked grid for editing: the corners are placed where the grid is on the current frame. */
@@ -199,10 +230,42 @@ class VisionEngine {
     if (!pose) { this.set({ manual: { active: false, region: m.region, pts: [] }, frozen: null, msg: "The tapped corners give an impossible camera pose (check the order: bottom-left, bottom-right, top-right, top-left)." }); return; }
     this.Hcur = H; this.lastGood = now;
     this.prevPyr = snap ? snap.pyr : null; this.pts = this.prevPyr ? detectFeatures(this.prevPyr[0], 90, 28) : [];
-    this.lastCamXY = null;
-    this.publishFix("manual", H, pose, null, 0, now, 40);
+    this.lastCamXY = null; this.failN = 0; this.keys = []; if (snap) this.setKey("anchor", snap.pyr, H, now);
+    this.publishFix("manual", H, pose, null, 0, now, null, undefined, 40);
     this.set({ manual: { active: false, region: m.region, pts: [] }, frozen: null, anchor: "manual", H, lost: false, msg: `Position fixed from the four corners of ${rc.label}. ` + (this.st.flowOn ? "Optical flow now follows the floor from this fix (drifts)." : "Enable optical flow to keep following after you move.") });
     this.frameCbs.forEach((cb) => cb());
+  }
+
+  /* ---- key frames ---- */
+  private setKey(kind: Key["kind"], pyr: Gray[], H: Mat3, now: number) {
+    const pts = detectFeatures(pyr[0], 140, 22);
+    this.keys = this.keys.filter((k) => k.kind !== kind).concat({ kind, pyr: pyramid(pyr[0], KEY_LEVELS), pts, H, at: now }); // 4 levels: a wider capture range than the per-frame 3-level flow
+  }
+  /** Register the live frame against a key frame (long-baseline LK + RANSAC). Returns the floor->image homography of the live frame. */
+  private keyTrack(k: Key, pyr: Gray[]): { H: Mat3; inliers: number; next: P2[] } | null {
+    if (k.pts.length < 20) return null;
+    const { out, ok } = trackLK(k.pyr, pyramid(pyr[0], KEY_LEVELS), k.pts, 9, 12), a: P2[] = [], b: P2[] = [];
+    out.forEach((q, i) => { if (ok[i]) { a.push(k.pts[i]); b.push(q); } });
+    // strict acceptance: a wrong registration is worse than none (tested on synthetic floor frames: >=20 inliers and >=25 % of the tracked points; 300 RANSAC rounds because the inlier ratio can be low over a long baseline)
+    const r = ransacHomography(a, b, 3.0 * (pyr[0].w / 640), 300); if (!r || r.n < 20 || r.n < 0.25 * a.length) return null;
+    const H = mul3(r.H, k.H), pose = poseFromHomography(H, this.K()); if (!pose || !plausible(pose)) return null;
+    return { H, inliers: r.n, next: b.filter((_, i) => r.inliers[i]) };
+  }
+  /** Flow just failed: freeze the last good frame (its pyramid, tracked points and grid) as a key so it can be re-registered over a long baseline. */
+  private holdKey(now: number) {
+    if (!this.prevPyr || !this.Hcur || this.pts.length < 20) return;
+    this.keys = this.keys.filter((k) => k.kind !== "held").concat({ kind: "held", pyr: pyramid(this.prevPyr[0], KEY_LEVELS), pts: this.pts.slice(), H: this.Hcur, at: now });
+  }
+  /** Try the most recent key frame first (closest to where the phone is now), then the pristine anchor. */
+  private reacquire(pyr: Gray[]) {
+    for (const k of [...this.keys].sort((p, q) => q.at - p.at)) { const r = this.keyTrack(k, pyr); if (r) return r; }
+    return null;
+  }
+  /** Do two floor->image homographies describe (nearly) the same view? Compared on the floor corners and centre, in pixels. */
+  private sameView(A: Mat3, B: Mat3, w: number): boolean {
+    const { roomL: W, roomB: Bm } = FLOOR; let worst = 0;
+    for (const P of [{ x: 0, y: 0 }, { x: W, y: 0 }, { x: W, y: Bm }, { x: 0, y: Bm }, { x: W / 2, y: Bm / 2 }]) { const a = apply(A, P), b = apply(B, P), d = Math.hypot(a.x - b.x, a.y - b.y); if (!Number.isFinite(d)) return false; worst = Math.max(worst, d); }
+    return worst < 0.15 * w;
   }
 
   /* ---- processing ---- */
@@ -236,7 +299,10 @@ class VisionEngine {
       const box = markers.map((m) => { const xs = m.corners.map((c) => c.x), ys = m.corners.map((c) => c.y), pad = 0.25 * (Math.max(...xs) - Math.min(...xs)); return { x0: Math.min(...xs) - pad, x1: Math.max(...xs) + pad, y0: Math.min(...ys) - pad, y1: Math.max(...ys) + pad }; });
       const inBox = (p: P2) => box.some((b) => p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1);
       const segs = gf.keep.filter((s) => !(inBox(s.a) && inBox(s.b)));
-      patch.segs = segs; patch.lineCorners = cornersOf(segs, w, h).filter((c) => !inBox(c));
+      const corners = cornersOf(segs, w, h).filter((c) => !inBox(c));
+      // an empty pass (motion blur, a hand in view) must not blank the overlay: keep the last result briefly
+      if (segs.length || corners.length) { patch.segs = segs; patch.lineCorners = corners; this.lastSegsKeep = now; }
+      else if (now - this.lastSegsKeep > SEG_HOLD_MS) { patch.segs = []; patch.lineCorners = []; }
       this.lastSegs = segs; this.lastSegsAt = now;
     }
 
@@ -250,41 +316,67 @@ class VisionEngine {
         this.Hcur = H; this.lastGood = now; fixed = true; this.lastCamXY = null;
         this.publishFix("marker", H, pose, rms, nUse, now, null, patch);
         patch.anchor = "marker"; patch.H = H; patch.lost = false; patch.msg = `Fix from ${nUse} registered marker${nUse > 1 ? "s" : ""} (reprojection error ${rms.toFixed(2)} px).`;
-        if (pyr && this.st.flowOn) { this.prevPyr = pyr; this.pts = detectFeatures(pyr[0], 140, 22); }
+        if (pyr && this.st.flowOn) {
+          this.prevPyr = pyr; this.pts = detectFeatures(pyr[0], 140, 22); this.failN = 0; this.keys = this.keys.filter((k) => k.kind !== "held"); patch.flowPts = this.pts.slice(0, 150); patch.flowHold = false; patch.flowFeatures = this.pts.length;
+          if (!this.keys.some((k) => k.kind === "anchor" && now - k.at < 1500)) this.setKey("anchor", pyr, H, now); // a marker view is an absolute, drift-free key frame
+        }
       } else if (H && pose) patch.msg = `Marker fit rejected: reprojection error ${rms.toFixed(1)} px is too large (wrong marker coordinates or a misread marker).`;
     }
 
-    // 2) optical-flow propagation from the latest anchor (drifts)
+    // 2) optical-flow propagation from the latest anchor (drifts).
+    //    A failed frame does NOT reset the reference frame: the following frames retry from the last good frame over a longer baseline, and after a few
+    //    failures the stored key frames are tried. Restarting flow on the current frame while keeping the stale grid (what used to happen) shifted the
+    //    grid by however far the phone had moved during the dropout and threw the phone off the floor map.
     if (!fixed && this.st.flowOn && this.Hcur && pyr) {
-      const r = this.prevPyr && this.pts.length >= 8 ? this.flowStep(pyr) : null;
-      if (r) {
-        this.Hcur = mul3(r.Hrel, this.Hcur);
-        if (
-  this.st.autoGrid &&
-  now - this.lastSegsAt < 180 &&
-  this.st.calib.phase === "locked"
-) {
-          const gc = this.gridCorrect(this.lastSegs, this.Hcur);
-          if (gc) { this.Hcur = gc.H; patch.gridFix = { lines: gc.n, ex: gc.ex, ey: gc.ey, rot: gc.dRot, scale: gc.dScale, at: Date.now(), total: this.st.gridFix.total + Math.hypot(gc.ex, gc.ey) }; }
+      if (!this.prevPyr) { this.prevPyr = pyr; this.pts = detectFeatures(pyr[0], 140, 22); this.failN = 0; patch.flowFeatures = this.pts.length; patch.flowPts = this.pts.slice(0, 150); patch.flowHold = false; }
+      else {
+        let Hn: Mat3 | null = null, inl = 0, next: P2[] = [], via: "flow" | "key" = "flow";
+        const r = this.failN === 0 && this.pts.length >= 8 ? this.flowStep(pyr) : null;
+        if (r) { Hn = mul3(r.Hrel, this.Hcur); inl = r.inliers; next = r.next; }
+        else {
+          if (this.failN === 0) this.holdKey(now); // from now on the last good frame is re-registered with the strict key-frame matcher
+          this.failN++;
+          if (now - this.lastKeyTry > KEY_RETRY_MS) {
+            this.lastKeyTry = now; const k = this.reacquire(pyr);
+            if (k) { Hn = k.H; inl = k.inliers; next = k.next; via = "key"; }
+          }
         }
-        const pose = poseFromHomography(this.Hcur, this.K());
-        if (pose) {
+        let pose = Hn ? poseFromHomography(Hn, this.K()) : null;
+        if (Hn && (!pose || !plausible(pose))) { Hn = null; pose = null; } // an impossible pose is a failed track, not a position
+        if (Hn && pose) {
+          this.failN = 0; this.Hcur = Hn; this.keys = this.keys.filter((k) => k.kind !== "held"); if (via === "key") this.lastCamXY = null;
+          // Drift cancel: re-register against the pristine anchor key frame whenever it is still in view. Skipped while grout correction is active (it is the better reference then).
+          const ak = this.keys.find((k) => k.kind === "anchor");
+          if (via === "flow" && ak && now - this.lastAnchorChk > ANCHOR_CHECK_MS && Date.now() - this.st.gridFix.at > 2000) {
+            this.lastAnchorChk = now; const a = this.keyTrack(ak, pyr);
+            if (a && this.sameView(a.H, this.Hcur, w)) { const A = norm9(a.H), B = norm9(this.Hcur); this.Hcur = A.map((v, n) => 0.5 * v + 0.5 * B[n]); }
+          }
+          if (this.st.autoGrid && now - this.lastSegsAt < 180 && this.st.calib.phase === "locked") {
+            const gc = this.gridCorrect(this.lastSegs, this.Hcur);
+            if (gc) { this.Hcur = gc.H; patch.gridFix = { lines: gc.n, ex: gc.ex, ey: gc.ey, rot: gc.dRot, scale: gc.dScale, at: Date.now(), total: this.st.gridFix.total + Math.hypot(gc.ex, gc.ey) }; }
+          }
+          const pose2 = poseFromHomography(this.Hcur, this.K()), fin = pose2 && plausible(pose2) ? pose2 : pose;
           this.lastGood = now; fixed = true;
-          const path = this.lastCamXY ? Math.hypot(pose.cam.x - this.lastCamXY.x, pose.cam.y - this.lastCamXY.y) : 0; this.lastCamXY = { x: pose.cam.x, y: pose.cam.y };
+          const path = this.lastCamXY ? Math.hypot(fin.cam.x - this.lastCamXY.x, fin.cam.y - this.lastCamXY.y) : 0; this.lastCamXY = { x: fin.cam.x, y: fin.cam.y };
           const total = this.st.flowPathMm + path;
-          this.publishFix("flow", this.Hcur, pose, null, 0, now, r.inliers, patch, 45 + 0.15 * total);
-          patch.flowPathMm = total; patch.H = this.Hcur; patch.lost = false; patch.msg = "Following the floor by optical flow. Position drifts; show a registered marker to correct it.";
+          this.publishFix("flow", this.Hcur, fin, null, 0, now, inl, patch, 45 + 0.15 * total);
+          patch.flowPathMm = total; patch.H = this.Hcur; patch.lost = false;
+          patch.msg = via === "key" ? "Floor re-acquired from the calibration view. Position drifts; show a registered marker to correct it." : "Following the floor by optical flow. Position drifts; show a registered marker to correct it.";
+          this.pts = next; if (this.pts.length < 40) this.pts = this.pts.concat(detectFeatures(pyr[0], 140 - this.pts.length, 22, this.pts));
+          this.prevPyr = pyr; patch.flowFeatures = this.pts.length; patch.flowPts = this.pts.slice(0, 150); patch.flowHold = false;
+          if (inl >= 25 && !this.keys.some((k) => k.kind === "recent" && now - k.at < RECENT_KEY_MS)) this.setKey("recent", pyr, this.Hcur, now);
+        } else {
+          // No usable track this frame. Keep the reference frame and its points; show candidate points on the live frame so the overlay does not go blank.
+          patch.flowFeatures = this.pts.length;
+          if (now - this.lastCand > CAND_MS) { this.lastCand = now; patch.flowPts = detectFeatures(pyr[0], 100, 24); patch.flowHold = true; }
         }
-        this.pts = r.next; if (this.pts.length < 40) this.pts = this.pts.concat(detectFeatures(pyr[0], 140 - this.pts.length, 22, this.pts));
-        patch.flowFeatures = this.pts.length;
-      } else { this.pts = detectFeatures(pyr[0], 140, 22); patch.flowFeatures = this.pts.length; }
-      this.prevPyr = pyr;
+      }
     }
     // 3) lost?
     if (!fixed && this.st.anchor !== null || (!fixed && this.st.fix)) {
       if (now - this.lastGood > LOST_MS) {
         patch.lost = true; patch.H = null;
-        patch.msg = this.st.flowOn ? "Camera tracking LOST: no registered marker in view and optical flow has too few matches. Position is held at the last fix." : "Camera tracking LOST: no registered marker in view. Position is held at the last fix.";
+        patch.msg = this.st.flowOn ? "Camera tracking LOST: no registered marker in view and optical flow has too few matches. Position is held at the last fix. Point the camera back at the floor as it looked when you calibrated: tracking re-attaches automatically." : "Camera tracking LOST: no registered marker in view. Position is held at the last fix.";
         if (!this.st.flowOn) this.Hcur = null;
       }
     } else if (!fixed && !this.st.fix) patch.msg = markers.length ? (markers.some((m) => m.known) ? patch.msg ?? this.st.msg : "Markers seen, but none is registered in the calibration table.") : "No marker in view. Show a registered marker or use manual tile corners.";

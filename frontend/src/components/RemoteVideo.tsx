@@ -30,10 +30,13 @@ export default function RemoteVideo({ url, state, live }: { url: string | null; 
       if (cs.phase === "locked") { if (cs.H && !state!.lost) grid(cs.H, "#facc15", false); else if (cs.calibH) { grid(cs.calibH, "#9ca3af", true); text("STATIC GRID: tracking lost", 10, h - 12, "#f87171"); } }
       else if (cs.phase === "edit" || cs.phase === "tap") {
         const H = cs.pts.length === 4 ? fitCalib(cs.pts, cs.mids) : null; if (H) grid(H, "#facc15", false);
+        else if (cs.pts.length >= 2) { g.strokeStyle = "#f0abfc"; g.lineWidth = 2; g.beginPath(); cs.pts.forEach((p, i) => { const q = P(p); i ? g.lineTo(q.x, q.y) : g.moveTo(q.x, q.y); }); if (cs.pts.length === 4) g.closePath(); g.stroke(); } // invalid corner shape: show the outline so the problem is visible
         cs.pts.forEach((p, i) => { const q = P(p); g.beginPath(); g.arc(q.x, q.y, 7, 0, 7); g.strokeStyle = "#f0abfc"; g.lineWidth = 2.5; g.stroke(); text(String(i + 1), q.x + 9, q.y - 7, "#f0abfc"); });
       }
+      // tracking points: green dots = optical-flow points being followed; cyan rings = candidate points while tracking is held / lost
+      if (state!.cam?.pts?.length) { const hold = !!state!.cam.ptsHold; g.save(); g.lineWidth = 1.5; g.strokeStyle = hold ? "#22d3ee" : "#052e16"; g.fillStyle = "#4ade80"; state!.cam.pts.forEach((p) => { const q = P(p); g.beginPath(); g.arc(q.x, q.y, hold ? 3.5 : 2.6, 0, 7); if (!hold) g.fill(); g.stroke(); }); g.restore(); }
       state!.cam?.markers.forEach((m) => { g.strokeStyle = m.known ? "#4ade80" : "#fb923c"; g.lineWidth = 2.5; g.beginPath(); m.corners.forEach((c, i) => { const q = P(c); i ? g.lineTo(q.x, q.y) : g.moveTo(q.x, q.y); }); g.closePath(); g.stroke(); const q = P(m.corners[0]); text(`ID ${m.id}`, q.x, q.y - 6, g.strokeStyle as string); });
-      const lines = [`Calibration: ${cs.phase === "off" ? "not calibrated" : cs.phase}`, `Tracking: ${state!.trackStatus}`]; lines.forEach((t, i) => text(t, 10, 18 + i * 16, "#e5e7eb"));
+      const lines = [`Calibration: ${cs.phase === "off" ? "not calibrated" : cs.phase}`, `Tracking: ${state!.trackStatus}${cs.phase === "locked" && state!.lost ? " (re-acquiring)" : ""}`]; lines.forEach((t, i) => text(t, 10, 18 + i * 16, "#e5e7eb"));
     };
     if (!url) { paint(null); return; }
     const img = new Image(); img.onload = () => paint(img); img.src = url;

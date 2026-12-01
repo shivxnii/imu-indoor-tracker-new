@@ -1,8 +1,6 @@
 # IMU Indoor Tracker
 
-> **Accelerometer streaming test (phone -> Firebase -> dashboard):** see [ACCEL_TEST.md](ACCEL_TEST.md).
-
-A web app (Vite + React + TypeScript). The default page is the simple accelerometer milestone: real phone X/Y/Z readings → Firebase Realtime Database → live laptop dashboard. The existing camera/tile/floor-calibration tracker is retained separately at `/#tracker` and is not needed for this milestone.
+A web app (Vite + React + TypeScript) that reads the real camera and motion sensors on the Android phone, estimates its position over a 2 × 2 tile floor, and can stream the phone session to a laptop dashboard over the same local Wi-Fi network. Sensor data and camera frames are sent only to the local laptop relay when a monitor is connected.
 
 ## Project layout
 
@@ -218,13 +216,3 @@ no millimetre accuracy is claimed. Uncertainty is shown only where the code calc
 ## Tracking repair update (2026-11-19)
 
 The first-run tracking mode now defaults to IMU so a walking test can run without first starting the camera. Walking step detection uses a more sensitive threshold and hysteresis, validates accelerometer samples, and updates the live position/trail/counters/speed for every detected step. The Stop and Pause controls remain available. See `REPAIR_NOTES.md` for the changes, test status, and sensor/positioning limitations.
-
-
-## 5. Accelerometer milestone demo (priority)
-For the requested phone-to-cloud-to-dashboard demonstration, follow [DEPLOY_NOW.txt](DEPLOY_NOW.txt) and [ACCEL_TEST.md](ACCEL_TEST.md).
-
-- Laptop dashboard: `https://YOUR-VERCEL-DOMAIN/#accel`
-- Phone sender: `https://YOUR-VERCEL-DOMAIN/#accel-send`
-- Optional original camera/tile tracker: `https://YOUR-VERCEL-DOMAIN/#tracker`
-
-The Firebase REST transport requires only `VITE_FIREBASE_DATABASE_URL`. It does not use the old local WebSocket relay, which is unavailable on a static Vercel deployment.

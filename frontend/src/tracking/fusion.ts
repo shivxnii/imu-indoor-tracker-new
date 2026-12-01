@@ -3,7 +3,7 @@ import { tracker, TState } from "./tracker";
 import { vision, CamFix, VisionState } from "../vision/engine";
 import { camera } from "../camera/cameraManager";
 import { Mode, modeStore } from "./mode";
-import { Pt, TileHit, tileAt } from "./grid";
+import { Pt, TileHit, clampToFloor, onFloor, tileAt } from "./grid";
 import { refStore, RefState } from "./reference";
 
 /*
@@ -14,6 +14,8 @@ import { refStore, RefState } from "./reference";
  *                (its heading is pulled to the camera) and takes over alone only while the camera has no fix (covered, blurred, off).
  *                Before this change optical-flow fixes were ignored in hybrid mode, so a slid phone did not move on the map at all.
  * Every update is logged with its source (IMU, Camera or Hybrid).
+ * FLOOR LIMIT: whatever the source, the displayed position and trail are held on the floor rectangle, so a drifting estimate can never leave the 3D/2D map.
+ *  When the raw estimate ran past the edge, the position is shown at the edge and the zone reads "outside the floor" (view.clamped is true).
  */
 export type Src = "IMU" | "Camera" | "Hybrid";
 export interface LogEntry { t: number; src: Src; text: string }
@@ -121,6 +123,10 @@ function build(mode: Mode, t: TState, v: VisionState, last: Src | null, sm: CamS
     trackStatus = !t.pos ? "waiting for first camera fix" : lost ? "camera lost, IMU only" : "tracking";
     quality = fix ? `${fix.source === "flow" ? `flow, ${fix.inliers ?? 0} inliers` : fix.source === "manual" ? "tile grid" : `${fix.nMarkers} marker(s)`}${v.gridFix.lines ? `, ${v.gridFix.lines} grout line(s)` : ""}` : "–";
   }
-  const zone = pos ? tileAt(t.cfg, pos.x, pos.y) : null;
+  // Floor limit (see the header). IMU/hybrid positions are already held by the tracker; the camera position comes straight from the vision engine, so it is held here.
+  const ranOff = !!pos && (!onFloor(t.cfg, pos) || (mode !== "camera" && t.clamped));
+  if (pos) pos = clampToFloor(t.cfg, pos);
+  if (mode === "camera") view = { ...view, pos, clamped: ranOff, trail: view.trail.map((p) => clampToFloor(t.cfg, p)) };
+  const zone = pos && !ranOff ? tileAt(t.cfg, pos.x, pos.y) : null;
   return { mode, view, pos, heading, z, zone, outside: !!pos && !zone, source, sourceNote: note, sigma, quality, lost, cameraStatus, imuStatus, trackStatus };
 }

@@ -1,19 +1,13 @@
-DEPLOY THIS VERSION
+DEPLOY THIS MERGED VERSION
 
-1. Push the contents of this folder (imu-indoor-tracker) to GitHub.
-2. Vercel Root Directory: frontend
-3. Build Command: npm run build
-4. Output Directory: dist
-5. Vercel Environment Variable:
-   VITE_FIREBASE_DATABASE_URL = exact URL shown in Firebase > Realtime Database
-6. Firebase Realtime Database > Rules: publish database.rules.json (temporary demo rules only).
-7. Redeploy.
+1. Push the contents of this folder (imu-indoor-tracker) to GitHub (replace the repo's files; see MERGE_NOTES.md for the safe way).
+2. Vercel: Root Directory = frontend, Build Command = npm run build, Output Directory = dist.
+3. Vercel environment variables (Production), then Redeploy:
+     VITE_RELAY_URL             wss://<your relay host>      (phone <-> laptop tracker sync; run the relay with: npm run relay)
+     VITE_FIREBASE_DATABASE_URL https://<db>-default-rtdb.firebaseio.com   (only for the /#accel Firebase test)
+4. Firebase Realtime Database > Rules: publish database.rules.json (temporary demo rules only).
 
-After deployment:
-Laptop: https://YOUR-VERCEL-DOMAIN/#accel
-Phone:  https://YOUR-VERCEL-DOMAIN/#accel-send
-Camera (optional, existing app): https://YOUR-VERCEL-DOMAIN/#tracker
-
-On BOTH phone and laptop select Firebase (cloud), session code test1.
-On phone tap Start streaming (phone sensor) and allow motion access.
-See ACCEL_TEST.md for details and safety notes.
+URLs after deployment
+  Phone (tracker, camera, map):  https://<site>/#phone
+  Laptop (live monitor):         https://<site>/#monitor      (a laptop browser opens it by default)
+  Firebase accelerometer test:   https://<site>/#accel  (laptop)   https://<site>/#accel-send  (phone)

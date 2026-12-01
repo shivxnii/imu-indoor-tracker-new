@@ -7,13 +7,15 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "relay": "tsx server/standalone.ts"
   },
   "dependencies": {
     "@types/three": "^0.169.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "three": "^0.169.0",
+    "tsx": "^4.23.15",
     "ws": "^8.23.0"
   },
   "devDependencies": {

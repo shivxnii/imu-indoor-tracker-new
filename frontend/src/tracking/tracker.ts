@@ -1,5 +1,5 @@
 import { manager, Sample } from "../sensors/sensorManager";
-import { Config, Pt, gridSize } from "./grid";
+import { Config, Pt, clampToFloor, gridSize } from "./grid";
 
 /*
  * POSITIONING ENGINE (reads only the real samples published by sensors/sensorManager.ts)
@@ -38,6 +38,7 @@ const STEP_MIN_GAP_MS = 320;
 const REF_AMPLITUDE = 3;      // m/s² peak-to-valley that maps to the nominal step length
 const START_SIGMA = 50;       // mm, tolerance of placing the phone on the declared start point
 const MAX_TRAIL = 5000;
+const SLIDE_LEAK = 0.2;       // 1/s velocity damping in sliding mode (was 0.45, which under-read a 25 cm slide by about 30%; stationary resets still stop drift)
 const PROCESS_NOISE = 40;     // mm per sqrt(second): how fast the IMU-only estimate loses certainty (used only when fusing with a camera)
 const REF_KEY = "imu-tracker.ref.v1";
 const loadRef = (): Pt => { try { const o = JSON.parse(localStorage.getItem(REF_KEY) || "null"); if (o && Number.isFinite(o.x) && Number.isFinite(o.y)) return { x: o.x, y: o.y }; } catch { /* ignore */ } return { x: 600, y: 600 }; }; // default: the + where the four tiles meet
@@ -46,7 +47,8 @@ const wrap360 = (d: number) => ((d % 360) + 360) % 360;
 const mean = (a: number[]) => a.reduce((x, y) => x + y, 0) / a.length;
 const sd = (a: number[]) => { const m = mean(a); return Math.sqrt(mean(a.map((x) => (x - m) ** 2))); };
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-const MARGIN = 800; // vision may place the phone outside the 2x2 floor (then the map says "outside the floor")
+// Every position source (steps, integrated acceleration, camera) is held on the floor rectangle. The map, the 3D scene and the telemetry never show the
+// phone beyond the floor edge; `clamped` tells the UI that the raw estimate ran past the edge (then the zone reads "outside the floor").
 
 class Tracker {
   private st: TState;
@@ -170,12 +172,13 @@ class Tracker {
   visionUpdate(f: { pos: Pt; sigma: number; heading: number | null; z: number }) {
     const st = this.st, now = performance.now();
     if (st.status === "paused") return;
-    const q = { x: clamp(f.pos.x, -MARGIN, st.cfg.roomL + MARGIN), y: clamp(f.pos.y, -MARGIN, st.cfg.roomB + MARGIN) };
+    if (!Number.isFinite(f.pos.x) || !Number.isFinite(f.pos.y)) return; // never let a bad camera number reach the map
+    const q = clampToFloor(st.cfg, f.pos), ranOff = q.x !== f.pos.x || q.y !== f.pos.y;
     this.visionAt = now; this.vx = 0; this.vy = 0;
     if (st.status === "not-calibrated" && !st.busy || !st.pos) {
       this.a0 = this.al; this.c0 = null; this.h0 = f.heading ?? st.startHeading; this.H = this.h0; this.lastG = 0;
       this.baseInit = false; this.sm = 0; this.above = false; this.wMax = -1e9; this.wMin = 1e9; this.sigmaT = now;
-      this.set({ status: "tracking", pos: q, heading: this.H, headingSrc: "camera", compassUsed: false, trail: [q], steps: 0, distance: 0, sigma: f.sigma, clamped: false, returnCheck: null, z: f.z, visionOk: true,
+      this.set({ status: "tracking", pos: q, heading: this.H, headingSrc: "camera", compassUsed: false, trail: [q], steps: 0, distance: 0, sigma: f.sigma, clamped: ranOff, returnCheck: null, z: f.z, visionOk: true,
         msg: `Following the camera: X ${q.x.toFixed(0)}, Y ${q.y.toFixed(0)} mm. The IMU takes over only if the camera loses the floor.` });
       return;
     }
@@ -184,10 +187,14 @@ class Tracker {
     let heading = st.heading;
     if (f.heading !== null) { const dh = wrap180(f.heading - this.H) * (Math.abs(wrap180(f.heading - this.H)) > 40 ? 1 : 0.5); this.H = wrap360(this.H + dh); this.h0 = wrap360(this.h0 + dh); heading = this.H; }
     const tr = st.trail, last = tr[tr.length - 1], moved = !last || Math.hypot(last.x - p.x, last.y - p.y) > 5;
-    this.set({ pos: p, heading, headingSrc: f.heading !== null ? "camera + gyroscope" : st.headingSrc, trail: moved ? [...tr, p].slice(-MAX_TRAIL) : tr, sigma: f.sigma, clamped: false, z: st.z === null ? f.z : st.z + 0.4 * (f.z - st.z), visionOk: true, speed: 0 });
+    this.set({ pos: p, heading, headingSrc: f.heading !== null ? "camera + gyroscope" : st.headingSrc, trail: moved ? [...tr, p].slice(-MAX_TRAIL) : tr, sigma: f.sigma, clamped: ranOff, z: st.z === null ? f.z : st.z + 0.4 * (f.z - st.z), visionOk: true, speed: 0 });
   }
   /** Called by the fusion layer when the camera has / has not got a usable fix. While vision is OK, IMU motion increments are ignored. */
-  setVisionOk(ok: boolean) { if (this.st.visionOk !== ok) this.set({ visionOk: ok, msg: ok ? this.st.msg : "Camera lost the floor: the IMU continues from the last camera position until it is found again." }); if (!ok) { this.vx = 0; this.vy = 0; } }
+  setVisionOk(ok: boolean) {
+    if (this.st.visionOk === ok) return; // the fusion layer calls this every 200 ms; zeroing the velocity on EVERY call kept IMU sliding from ever building up speed, so the map never moved
+    this.set({ visionOk: ok, msg: ok ? this.st.msg : "Camera lost the floor: the IMU continues from the last camera position until it is found again." });
+    if (!ok) { this.vx = 0; this.vy = 0; }
+  }
 
   recordReturnCheck() {
     const { pos, start, steps } = this.st;
@@ -254,12 +261,14 @@ class Tracker {
     if (mag < 0.22 && this.gyroMag < 5) this.stillMs += dt * 1000; else this.stillMs = 0;
     if (this.stillMs > 250) { this.vx = 0; this.vy = 0; if (st.speed) this.set({ speed: 0 }); return; }
     const th = (this.H * Math.PI) / 180, aE = ay * Math.sin(th) + ax * Math.cos(th), aN = ay * Math.cos(th) - ax * Math.sin(th); // phone frame -> floor (X right, Y up), m/s²
-    this.vx = (this.vx + aE * 1000 * dt) * (1 - 0.45 * dt); this.vy = (this.vy + aN * 1000 * dt) * (1 - 0.45 * dt); // mm/s with gentle leak
+    this.vx = (this.vx + aE * 1000 * dt) * (1 - SLIDE_LEAK * dt); this.vy = (this.vy + aN * 1000 * dt) * (1 - SLIDE_LEAK * dt); // mm/s with gentle leak
     const sp = Math.hypot(this.vx, this.vy); if (sp > 2000) { this.vx *= 2000 / sp; this.vy *= 2000 / sp; }
     if (sp < 5) return;
-    const nx = clamp(st.pos.x + this.vx * dt, -MARGIN, st.cfg.roomL + MARGIN), ny = clamp(st.pos.y + this.vy * dt, -MARGIN, st.cfg.roomB + MARGIN), p = { x: nx, y: ny };
+    const rx = st.pos.x + this.vx * dt, ry = st.pos.y + this.vy * dt, p = clampToFloor(st.cfg, { x: rx, y: ry }), hitX = p.x !== rx, hitY = p.y !== ry;
+    if (hitX) this.vx = 0; // the phone cannot slide through the edge of the floor: stop that velocity component instead of letting it wind up
+    if (hitY) this.vy = 0;
     const tr = st.trail, last = tr[tr.length - 1], moved = !last || Math.hypot(last.x - p.x, last.y - p.y) > 5;
-    this.set({ pos: p, trail: moved ? [...tr, p].slice(-MAX_TRAIL) : tr, distance: st.distance + Math.hypot(this.vx, this.vy) * dt, speed: sp, sigma: Math.sqrt((st.sigma ?? START_SIGMA) ** 2 + (PROCESS_NOISE * 2) ** 2 * dt) });
+    this.set({ pos: p, clamped: hitX || hitY, trail: moved ? [...tr, p].slice(-MAX_TRAIL) : tr, distance: st.distance + Math.hypot(this.vx, this.vy) * dt, speed: sp, sigma: Math.sqrt((st.sigma ?? START_SIGMA) ** 2 + (PROCESS_NOISE * 2) ** 2 * dt) });
   }
   private onAcc(s: Sample) {
     const st = this.st;

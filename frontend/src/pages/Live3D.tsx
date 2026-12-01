@@ -7,6 +7,7 @@ import Floor3D from "../components/Floor3D";
 import CameraPanel from "../components/CameraPanel";
 import { useDisplay } from "../tracking/fusion";
 import { MODE_LABEL } from "../tracking/mode";
+import { useMotion } from "../sensors/motionExtras";
 
 const f0 = (v: number) => v.toFixed(0);
 const HEADINGS: [string, number][] = [["+Y (up)", 0], ["+X (right)", 90], ["−Y (down)", 180], ["−X (left)", 270]];
@@ -21,6 +22,8 @@ export default function Live3D() {
   const canCal = snap.running && live("ori") && live("acc") && !t.busy && !calibrated;
   const statusText = { "not-calibrated": "Not calibrated", ready: "Calibrated, ready to track", tracking: "Tracking", paused: "Paused" }[t.status];
   const dx = t.pos ? t.pos.x - t.start.x : 0, dy = t.pos ? t.pos.y - t.start.y : 0;
+  const ddx = d.pos ? d.pos.x - t.start.x : 0, ddy = d.pos ? d.pos.y - t.start.y : 0; // displayed (camera/IMU fused) position, same as the laptop shows
+  const mo = useMotion(), c1 = (mm: number) => (mm / 10).toFixed(1), tri = (v: (number | null)[] | null) => (v ? v.map((x) => (x === null ? "–" : (x >= 0 ? "+" : "") + x.toFixed(2))).join("  ") : "–");
 
   return (
     <section>
@@ -34,6 +37,9 @@ export default function Live3D() {
             <tr><td>Current zone</td><td><b>{tile ? `${tile.id} (Zone ${tile.zone})` : d.outside ? "Outside the floor" : "Unknown"}</b></td></tr>
             <tr><td>X</td><td>{d.pos ? `${f0(d.pos.x)} mm` : "–"}</td></tr>
             <tr><td>Y</td><td>{d.pos ? `${f0(d.pos.y)} mm` : "–"}</td></tr>
+            <tr><td>Moved from start point</td><td><b>{d.pos ? `ΔX ${ddx >= 0 ? "+" : ""}${c1(ddx)} cm, ΔY ${ddy >= 0 ? "+" : ""}${c1(ddy)} cm, distance ${c1(Math.hypot(ddx, ddy))} cm` : "–"}</b></td></tr>
+            <tr><td>Accelerometer incl. gravity</td><td>{tri(mo.g)} m/s²</td></tr>
+            <tr><td>Accelerometer without gravity</td><td>{mo.l ? `${tri(mo.l)} m/s²` : "not provided by this phone"}</td></tr>
             <tr><td>Heading</td><td>{d.heading === null ? "–" : `${Math.round(d.heading) % 360}° (0° = +Y, clockwise)`}</td></tr>
             <tr><td>Heading source</td><td>{d.mode === "camera" ? "camera (image up-direction)" : t.headingSrc}</td></tr>
             <tr><td>Position source</td><td>{d.source}{d.sourceNote ? ` — ${d.sourceNote}` : ""}</td></tr>
@@ -107,7 +113,7 @@ export default function Live3D() {
             <li>Walk back to the start point and press Record return check.</li>
           </ol>
           <div className="row"><button className="alt" disabled={!calibrated} onClick={() => tracker.recordReturnCheck()}>Record return check</button></div>
-          {calibrated && <p className="val pre">{`Difference from start now: ΔX ${f0(dx)} mm, ΔY ${f0(dy)} mm, distance ${f0(Math.hypot(dx, dy))} mm`}</p>}
+          {calibrated && <p className="val pre">{`Difference from start now: ΔX ${f0(dx)} mm (${c1(dx)} cm), ΔY ${f0(dy)} mm (${c1(dy)} cm), distance ${f0(Math.hypot(dx, dy))} mm (${c1(Math.hypot(dx, dy))} cm)`}</p>}
           {t.returnCheck && <p className="val pre">{`Return check at ${t.returnCheck.at}: ΔX ${f0(t.returnCheck.dx)} mm, ΔY ${f0(t.returnCheck.dy)} mm, error ${f0(t.returnCheck.dist)} mm after ${t.returnCheck.steps} steps. Nothing is corrected automatically.`}</p>}
         </div>
       </div>

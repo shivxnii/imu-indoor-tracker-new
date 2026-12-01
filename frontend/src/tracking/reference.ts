@@ -19,8 +19,27 @@ class RefStore {
   private st: RefState = { camOff: null, snap: null, paused: false, held: null, msg: "" };
   private ls = new Set<() => void>();
   constructor() {
+    manager.subscribe(() => { void this.autoStart(); });
     let locked = false;
     vision.subscribe(() => { const now = vision.getSnapshot().calib.phase === "locked"; if (locked && !now && this.st.camOff) this.set({ camOff: null, snap: this.st.snap ? { ...this.st.snap, gridLocked: false } : null, msg: "Floor calibration changed, so the camera reference was cleared. Press Set reference point again." }); locked = now; });
+  }
+  /**
+   * AUTO-START: turning the sensors on is enough. When accelerometer + orientation are live and the IMU is not calibrated yet, calibrate at the reference
+   * point (phone still and flat for 2 s) and start tracking, so position/telemetry appear without pressing anything else. If calibration is refused (phone
+   * moving or tilted) it retries every few seconds, up to 6 times; the manual buttons still work. Turning the sensors off re-arms it.
+   */
+  private autoBusy = false; private autoTries = 0; private autoAt = 0;
+  private async autoStart() {
+    if (!manager.isRunning()) { this.autoTries = 0; return; }
+    if (this.autoBusy || this.autoTries >= 6 || Date.now() - this.autoAt < 4000) return;
+    const t = tracker.getSnapshot(); if (t.status !== "not-calibrated" || t.busy) return;
+    const views = manager.getSnapshot().views, live = (k: string) => views.find((x) => x.key === k)?.tone === "ok";
+    if (!(live("acc") && live("ori"))) return;
+    this.autoBusy = true; this.autoTries++;
+    try {
+      await this.setReference();
+      if (tracker.getSnapshot().status === "ready") { this.startTracking(); this.autoTries = 99; } // once per sensor session: a later manual "Recalibrate" is respected
+    } finally { this.autoBusy = false; this.autoAt = Date.now(); }
   }
   subscribe = (l: () => void) => { this.ls.add(l); return () => { this.ls.delete(l); }; };
   getSnapshot = () => this.st;

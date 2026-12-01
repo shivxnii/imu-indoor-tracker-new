@@ -34,6 +34,9 @@ export default function CameraView({ compact = false }: { compact?: boolean }) {
       g.strokeStyle = "#22d3ee"; g.lineWidth = 2;
       s.segs.forEach((sg) => { g.beginPath(); g.moveTo(sg.a.x, sg.a.y); g.lineTo(sg.b.x, sg.b.y); g.stroke(); });
       s.lineCorners.forEach((p) => { g.beginPath(); g.arc(p.x, p.y, 5, 0, 7); g.fillStyle = "#22d3ee"; g.fill(); });
+      // tracking points: green dots = optical-flow points being followed; cyan rings = candidate points on the live frame while tracking is held / lost
+      if (!(s.frozen || s.manual.active)) { const hold = s.flowHold; g.save(); g.lineWidth = 1.5; g.strokeStyle = hold ? "#22d3ee" : "#052e16"; g.fillStyle = "#4ade80";
+        s.flowPts.forEach((p) => { g.beginPath(); g.arc(p.x, p.y, hold ? 4 : 3, 0, 7); if (!hold) g.fill(); g.stroke(); }); g.restore(); }
       // projected four-tile grid from the current fix
       if (s.H && !s.lost && s.calib.phase === "off") {
         const { tileL, tileB, roomL, roomB } = FLOOR;
@@ -80,7 +83,7 @@ export default function CameraView({ compact = false }: { compact?: boolean }) {
       // status lines (calibration / detection / tracking) on the video
       { const calS = cs.phase === "locked" ? "locked" : cs.phase === "edit" ? "adjusting corners" : cs.phase === "tap" ? `tapping corners ${cs.pts.length}/4` : "not calibrated";
         const grS = cs.phase !== "locked" ? "–" : !s.grout.v && !s.grout.h ? "checking…" : `V ${s.grout.v?.ok ? "found" : "unsure"} · H ${s.grout.h?.ok ? "found" : "unsure"}`;
-        const trS = cs.phase !== "locked" ? "–" : s.lost ? "LOST" : s.fix?.source === "flow" ? "optical flow (drifts)" : s.fix?.source === "marker" ? "marker" : "calibration fix";
+        const trS = cs.phase !== "locked" ? "–" : s.lost ? "LOST (re-acquiring)" : s.fix?.source === "flow" ? "optical flow (drifts)" : s.fix?.source === "marker" ? "marker" : "calibration fix";
         g.font = "bold 14px system-ui,sans-serif"; [`Calibration: ${calS}`, `Grout detection: ${grS}`, `Tracking: ${trS}`].forEach((t, i) => { g.lineWidth = 4; g.strokeStyle = "rgba(0,0,0,.8)"; g.strokeText(t, 10, 20 + i * 18); g.fillStyle = "#e5e7eb"; g.fillText(t, 10, 20 + i * 18); }); }
       // markers
       s.markers.forEach((m) => { poly(m.corners, m.known ? "#4ade80" : "#fb923c", 3); text(`ID ${m.id}${m.known ? "" : " (unregistered)"}`, m.corners[0].x, m.corners[0].y - 8, m.known ? "#4ade80" : "#fb923c"); });
